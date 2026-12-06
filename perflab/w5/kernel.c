@@ -2,6 +2,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
+
 #define NUM_THREADS 4
 
 typedef struct {
@@ -11,12 +12,12 @@ typedef struct {
 
 static SegmentFunc *segments = NULL;
 static long num_segments = 0;
+static long total_n = 0;
 static const uint8_t *g_c = NULL;
 static const uint32_t *g_ta = NULL;
 static const uint32_t *g_tb = NULL;
 
 static atomic_long next_segment = 0;
-
 
 void* worker(void* arg) {
     (void)arg;
@@ -27,22 +28,17 @@ void* worker(void* arg) {
         long end_seg = start_seg + 4;
         if (end_seg > num_segments) end_seg = num_segments;
         
-        int count = end_seg - start_seg;
+        int count = (int)(end_seg - start_seg);
 
         uint32_t A[4] = {1, 1, 1, 1};
         uint32_t B[4] = {0, 0, 0, 0};
 
-        for (int j = 0; j < STRIDE; j++) {
-            for (int k = 0; k < count; k++) {
-                long seg_idx = start_seg + k;
-                long idx = seg_idx * STRIDE + j;
-
-                if (idx >= n) continue; 
-                
-                uint8_t ci = g_c[idx];
+        for (int k = 0; k < count; k++) {
+            long start_idx = (start_seg + k) * STRIDE;
+            for (int j = 0; j < STRIDE; j++) {
+                uint8_t ci = g_c[start_idx + j];
                 uint32_t ta_val = g_ta[ci];
                 uint32_t tb_val = g_tb[ci];
-                
                 A[k] = ta_val * A[k];
                 B[k] = ta_val * B[k] + tb_val;
             }
@@ -61,6 +57,7 @@ uint32_t run_kernel(const uint8_t *c, long n, const uint32_t ta[256], const uint
     g_c = c;
     g_ta = ta;
     g_tb = tb;
+    total_n = n;
 
     num_segments = n / STRIDE;
 
