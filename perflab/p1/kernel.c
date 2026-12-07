@@ -8,7 +8,7 @@
 #define TILE 32
 #define EDGE_T 64
 #define NTHREADS 4
-#define ROWS_PER_TASK 32
+#define ROWS_PER_TASK 64
 
 typedef struct {
     uint8_t *pad;
@@ -37,17 +37,15 @@ static void *worker(void *arg) {
     memset(lhist, 0, 256 * sizeof(uint32_t));
     memset(ltiles, 0, (size_t)TW * TH * sizeof(uint32_t));
 
-    uint16_t *row_tmp = malloc(5 * W * sizeof(uint16_t));
-    uint8_t *b = malloc(3 * W);
-    int32_t *s_rows = malloc(3 * W * sizeof(int32_t));
-    int16_t *gx_curr = malloc(W * sizeof(int16_t));
-    int16_t *gy_curr = malloc(W * sizeof(int16_t));
-    
-    if (!row_tmp || !b || !s_rows || !gx_curr || !gy_curr) abort();
+    uint16_t *tmp_row = malloc(5 * W * sizeof(uint16_t));
+    uint8_t *b_buf = malloc(3 * Wpad);
+    int32_t *s_buf = malloc(3 * W * sizeof(int32_t));
+    int16_t *gx_buf = malloc(3 * W * sizeof(int16_t));
+    int16_t *gy_buf = malloc(3 * W * sizeof(int16_t));
+    uint8_t **blur_rows = malloc((ROWS_PER_TASK + 2) * sizeof(uint8_t *));
+    for (int i = 0; i < ROWS_PER_TASK + 2; i++) blur_rows[i] = malloc(W);
 
-    int32_t *s0 = s_rows;
-    int32_t *s1 = s_rows + W;
-    int32_t *s2 = s_rows + 2 * W;
+    if (!tmp_row || !b_buf || !s_buf || !gx_buf || !gy_buf || !blur_rows) abort();
 
     for (;;) {
         pthread_mutex_lock(&c->lock);
@@ -59,89 +57,60 @@ static void *worker(void *arg) {
         int y_end = y_start + ROWS_PER_TASK;
         if (y_end > H) y_end = H;
 
-        for (int y = y_start - 1; y <= y_end; y++) {
-            if (y < 0 || y >= H) continue;
+        int h_len = y_end - y_start + 2;
+        
+        // 1. 针对当前块，精准计算所需的模糊行（绝不越界，绝不使用未初始化数据）
+        for (int i = 0; i < h_len; i++) {
+            int y = y_start - 1 + i;
+            if (y < 0) y = 0;
+            if (y >= H) y = H - 1;
 
-            int ym = y == 0 ? 0 : y - 1;
-            int yp = y + 1 >= H ? H - 1 : y + 1;
-            
-            for (int d = -1; d <= 1; d++) {
-                int ry = (d == -1) ? ym : (d == 0 ? y : yp);
-                for (int k = 0; k < 5; k++) {
-                    const uint8_t *src = pad + (size_t)(ry + k) * Wpad;
-                    uint16_t *dst = row_tmp + (size_t)k * W;
-                    for (int x = 0; x < W; x++) {
-                        dst[x] = (uint16_t)(src[x] + 4*src[x+1] + 6*src[x+2] + 4*src[x+3] + src[x+4]);
-                    }
-                }
-                uint8_t *out_b = b + (size_t)(d + 1) * W;
+            for (int k = 0; k < 5; k++) {
+                int ry = y - 2 + k;
+                if (ry < 0) ry = 0;
+                if (ry >= H) ry = H - 1;
+                const uint8_t *src = pad + (size_t)(ry + 2) * Wpad;
+                uint16_t *dst = tmp_row + k * W;
                 for (int x = 0; x < W; x++) {
-                    int sum = row_tmp[x] + 4*row_tmp[W + x] + 6*row_tmp[2*W + x] + 4*row_tmp[3*W + x] + row_tmp[4*W + x];
-                    out_b[x] = (uint8_t)((sum + 128) >> 8);
+                    dst[x] = (uint16_t)(src[x] + 4 * src[x+1] + 6 * src[x+2] + 4 * src[x+3] + src[x+4]);
                 }
             }
+            for (int x = 0; x < W; x++) {
+                int sum = tmp_row[x] + 4 * tmp_row[W + x] + 6 * tmp_row[2*W + x] + 4 * tmp_row[3*W + x] + tmp_row[4*W + x];
+                blur_rows[i][x] = (uint8_t)((sum + 128) >> 8);
+            }
+        }
 
-            const uint8_t *b0 = b;
-            const uint8_t *b1 = b + W;
-            const uint8_t *b2 = b + 2*W;
-            
-            int32_t *target_s = (y == y_start - 1) ? s0 : (y == y_start ? s1 : s2);
+        // 2. 计算 Sobel 和 s
+        for (int y = y_start; y < y_end; y++) {
+            int idx = y - y_start + 1;
+            uint8_t *b0 = blur_rows[idx - 1];
+            uint8_t *b1 = blur_rows[idx];
+            uint8_t *b2 = blur_rows[idx + 1];
+
+            int32_t *p_s = s_buf + ((y - y_start) % 3) * W;
+            int16_t *p_gx = gx_buf + ((y - y_start) % 3) * W;
+            int16_t *p_gy = gy_buf + ((y - y_start) % 3) * W;
+
             for (int x = 0; x < W; x++) {
                 int xm = x == 0 ? 0 : x - 1;
                 int xp = x + 1 >= W ? W - 1 : x + 1;
                 int gx = (b0[xp] + 2*b1[xp] + b2[xp]) - (b0[xm] + 2*b1[xm] + b2[xm]);
                 int gy = (b2[xm] + 2*b2[x] + b2[xp]) - (b0[xm] + 2*b0[x] + b0[xp]);
-                target_s[x] = gx*gx + gy*gy;
-                if (y == y_start) {
-                    gx_curr[x] = (int16_t)gx;
-                    gy_curr[x] = (int16_t)gy;
-                }
+                p_s[x] = gx * gx + gy * gy;
+                p_gx[x] = (int16_t)gx;
+                p_gy[x] = (int16_t)gy;
             }
         }
 
+        // 3. 直方图和 NMS
         for (int y = y_start; y < y_end; y++) {
-            int32_t *s_prev = (y == y_start) ? s0 : s0;
-            int32_t *s_curr = (y == y_start) ? s1 : s0;
-            int32_t *s_next = (y == y_start) ? s2 : s2;
-            
-            if (y > y_start) {
-                int32_t *tmp = s0; s0 = s1; s1 = s2; s2 = tmp;
-                s_prev = s0; s_curr = s1; s_next = s2;
-                
-                int next_y = y + 1;
-                if (next_y < y_end) {
-                    int ym = next_y == 0 ? 0 : next_y - 1;
-                    int yp = next_y + 1 >= H ? H - 1 : next_y + 1;
-                    for (int d = -1; d <= 1; d++) {
-                        int ry = (d == -1) ? ym : (d == 0 ? next_y : yp);
-                        for (int k = 0; k < 5; k++) {
-                            const uint8_t *src = pad + (size_t)(ry + k) * Wpad;
-                            uint16_t *dst = row_tmp + (size_t)k * W;
-                            for (int x = 0; x < W; x++) {
-                                dst[x] = (uint16_t)(src[x] + 4*src[x+1] + 6*src[x+2] + 4*src[x+3] + src[x+4]);
-                            }
-                        }
-                        uint8_t *out_b = b + (size_t)(d + 1) * W;
-                        for (int x = 0; x < W; x++) {
-                            int sum = row_tmp[x] + 4*row_tmp[W + x] + 6*row_tmp[2*W + x] + 4*row_tmp[3*W + x] + row_tmp[4*W + x];
-                            out_b[x] = (uint8_t)((sum + 128) >> 8);
-                        }
-                    }
-                    
-                    const uint8_t *b0 = b;
-                    const uint8_t *b1 = b + W;
-                    const uint8_t *b2 = b + 2*W;
-                    for (int x = 0; x < W; x++) {
-                        int xm = x == 0 ? 0 : x - 1;
-                        int xp = x + 1 >= W ? W - 1 : x + 1;
-                        int gx = (b0[xp] + 2*b1[xp] + b2[xp]) - (b0[xm] + 2*b1[xm] + b2[xm]);
-                        int gy = (b2[xm] + 2*b2[x] + b2[xp]) - (b0[xm] + 2*b0[x] + b0[xp]);
-                        s_next[x] = gx*gx + gy*gy;
-                        gx_curr[x] = (int16_t)gx;
-                        gy_curr[x] = (int16_t)gy;
-                    }
-                }
-            }
+            int idx = (y - y_start) % 3;
+            int32_t *s_curr = s_buf + idx * W;
+            int32_t *s_prev = s_buf + ((y - y_start - 1 + 3) % 3) * W;
+            int32_t *s_next = s_buf + ((y - y_start + 1) % 3) * W;
+            int16_t *gx_curr = gx_buf + idx * W;
+            int16_t *gy_curr = gy_buf + idx * W;
 
             for (int x = 0; x < W; x++) {
                 int32_t v = s_curr[x];
@@ -171,14 +140,14 @@ static void *worker(void *arg) {
                     a = x < W-1 ? s_prev[x+1] : 0;
                     b_val = x > 0 ? s_next[x-1] : 0;
                 }
-                
                 if (v > a && v >= b_val) ltiles[ty + x / TILE]++;
             }
         }
     }
 
-    free(row_tmp); free(b); free(s_rows);
-    free(gx_curr); free(gy_curr);
+    for (int i = 0; i < ROWS_PER_TASK + 2; i++) free(blur_rows[i]);
+    free(blur_rows);
+    free(tmp_row); free(b_buf); free(s_buf); free(gx_buf); free(gy_buf);
     return NULL;
 }
 
@@ -202,7 +171,6 @@ void run_kernel(const uint8_t *img, int W, int H, uint32_t hist[256], uint32_t *
         if (src_y >= H) src_y = H - 1;
         const uint8_t *src_row = img + (size_t)src_y * W;
         uint8_t *dst_row = pad + (size_t)y * c.Wpad;
-        
         for (int x = 0; x < c.Wpad; x++) {
             int src_x = x - 2;
             if (src_x < 0) src_x = 0;
