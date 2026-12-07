@@ -1,174 +1,240 @@
-#include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <pthread.h>
 #include "kernel.h"
 
 #define TILE 32
 #define EDGE_T 64
-#define NT 4
-
-static const int G[5] = {1, 4, 6, 4, 1};
+#define NTHREADS 4
+#define ROWS_PER_TASK 32
 
 typedef struct {
-    const uint8_t *img;
+    uint8_t *pad;
     int W, H;
-    int y0, y1;
-    uint32_t hist[256];
+    int Wpad, Hpad;
+    int TW, TH;
+    uint32_t *hist;
     uint32_t *tiles;
-    int TW;
-} Task;
+    int next_task;
+    int tid_counter;
+    pthread_mutex_t lock;
+} Ctx;
 
-static void *worker(void *arg)
-{
-    Task *t = (Task *)arg;
-    int W = t->W, H = t->H;
-    int y0 = t->y0, y1 = t->y1;
-    int TW = t->TW;
-    uint32_t *tiles = t->tiles;
+static void *worker(void *arg) {
+    Ctx *c = (Ctx *)arg;
+    const int W = c->W, H = c->H, Wpad = c->Wpad;
+    const int TW = c->TW, TH = c->TH;
+    const uint8_t *pad = c->pad;
 
-    int bw = W + 4;
-    int bh = (y1 - y0) + 4;
-    int *b = (int *)malloc((size_t)bw * bh * sizeof(int));
-    int *gxbuf = (int *)malloc((size_t)W * 3 * sizeof(int));
-    int *gybuf = (int *)malloc((size_t)W * 3 * sizeof(int));
-    int *sbuf = (int *)malloc((size_t)W * 3 * sizeof(int));
-    if (!b || !gxbuf || !gybuf || !sbuf) abort();
+    pthread_mutex_lock(&c->lock);
+    int tid = c->tid_counter++;
+    pthread_mutex_unlock(&c->lock);
 
-    for (int yy = 0; yy < bh; yy++) {
-        int sy = yy - 2 + y0;
-        if (sy < 0) sy = 0;
-        if (sy >= H) sy = H - 1;
-        const uint8_t *row = t->img + (size_t)sy * W;
-        int *dst = b + (size_t)yy * bw;
-        dst[0] = row[0];
-        dst[1] = row[0];
-        for (int x = 0; x < W; x++) dst[x + 2] = row[x];
-        dst[W + 2] = row[W - 1];
-        dst[W + 3] = row[W - 1];
-    }
+    uint32_t *lhist = c->hist + (size_t)tid * 256;
+    uint32_t *ltiles = c->tiles + (size_t)tid * TW * TH;
+    memset(lhist, 0, 256 * sizeof(uint32_t));
+    memset(ltiles, 0, (size_t)TW * TH * sizeof(uint32_t));
 
-    for (int yy = 0; yy < bh; yy++) {
-        int *row = b + (size_t)yy * bw;
-        int *out = row + 2;
-        for (int x = 0; x < W; x++) {
-            int s = 0;
-            for (int dx = 0; dx < 5; dx++) s += G[dx] * row[x + dx];
-            out[x] = s;
-        }
-    }
+    uint16_t *row_tmp = malloc(5 * W * sizeof(uint16_t));
+    uint8_t *b = malloc(3 * W);
+    int32_t *s_rows = malloc(3 * W * sizeof(int32_t));
+    int16_t *gx_curr = malloc(W * sizeof(int16_t));
+    int16_t *gy_curr = malloc(W * sizeof(int16_t));
+    
+    if (!row_tmp || !b || !s_rows || !gx_curr || !gy_curr) abort();
 
-    for (int yy = 0; yy < bh; yy++) {
-        int *row = b + (size_t)yy * bw;
-        for (int x = 0; x < W; x++) {
-            int s = 0;
-            for (int dy = 0; dy < 5; dy++) s += G[dy] * row[(size_t)(yy - 2 + dy) * bw + x + 2];
-            b[(size_t)yy * bw + x + 2] = (s + 128) >> 8;
-        }
-    }
+    int32_t *s0 = s_rows;
+    int32_t *s1 = s_rows + W;
+    int32_t *s2 = s_rows + 2 * W;
 
-    for (int i = 0; i < 256; i++) t->hist[i] = 0;
+    for (;;) {
+        pthread_mutex_lock(&c->lock);
+        int t = c->next_task++;
+        pthread_mutex_unlock(&c->lock);
 
-    int *prev_gx = gxbuf, *cur_gx = gxbuf + W, *next_gx = gxbuf + 2 * W;
-    int *prev_gy = gybuf, *cur_gy = gybuf + W, *next_gy = gybuf + 2 * W;
-    int *prev_s = sbuf, *cur_s = sbuf + W, *next_s = sbuf + 2 * W;
+        int y_start = t * ROWS_PER_TASK;
+        if (y_start >= H) break;
+        int y_end = y_start + ROWS_PER_TASK;
+        if (y_end > H) y_end = H;
 
-    for (int y = y0 - 1; y <= y1; y++) {
-        int yy = y - y0 + 2;
-        int y0c = yy - 1 < 0 ? 0 : yy - 1;
-        int y2c = yy + 1 >= bh ? bh - 1 : yy + 1;
-        int *r0 = b + (size_t)y0c * bw;
-        int *r1 = b + (size_t)yy * bw;
-        int *r2 = b + (size_t)y2c * bw;
+        for (int y = y_start - 1; y <= y_end; y++) {
+            if (y < 0 || y >= H) continue;
 
-        for (int x = 0; x < W; x++) {
-            int x0 = x, x2 = x + 4;
-            int xm = x + 1;
-            int gx = (r0[x2] + 2 * r1[x2] + r2[x2]) - (r0[x0] + 2 * r1[x0] + r2[x0]);
-            int gy = (r2[x0] + 2 * r2[xm] + r2[x2]) - (r0[x0] + 2 * r0[xm] + r0[x2]);
-            int s = gx * gx + gy * gy;
-            cur_gx[x] = gx;
-            cur_gy[x] = gy;
-            cur_s[x] = s;
-        }
-
-        int valid = (y >= y0 && y < y1);
-        int has_prev = (y - 1 >= 0);
-        int has_next = (y + 1 < H);
-
-        if (valid) {
-            for (int x = 0; x < W; x++) {
-                int v = cur_s[x];
-                int m;
-                if (v > 65025) m = 255;
-                else m = (int)sqrtf((float)v);
-                t->hist[m]++;
-
-                if (v < EDGE_T * EDGE_T) continue;
-                int gx = cur_gx[x], gy = cur_gy[x];
-                int ax = gx < 0 ? -gx : gx;
-                int ay = gy < 0 ? -gy : gy;
-                int a, bb;
-                if (12 * ay <= 5 * ax) {
-                    a = x > 0 ? cur_s[x - 1] : 0;
-                    bb = x < W - 1 ? cur_s[x + 1] : 0;
-                } else if (12 * ax <= 5 * ay) {
-                    a = has_prev ? prev_s[x] : 0;
-                    bb = has_next ? next_s[x] : 0;
-                } else if ((gx > 0) == (gy > 0)) {
-                    a = (has_prev && x > 0) ? prev_s[x - 1] : 0;
-                    bb = (has_next && x < W - 1) ? next_s[x + 1] : 0;
-                } else {
-                    a = (has_prev && x < W - 1) ? prev_s[x + 1] : 0;
-                    bb = (has_next && x > 0) ? next_s[x - 1] : 0;
+            int ym = y == 0 ? 0 : y - 1;
+            int yp = y + 1 >= H ? H - 1 : y + 1;
+            
+            for (int d = -1; d <= 1; d++) {
+                int ry = (d == -1) ? ym : (d == 0 ? y : yp);
+                for (int k = 0; k < 5; k++) {
+                    const uint8_t *src = pad + (size_t)(ry + k) * Wpad;
+                    uint16_t *dst = row_tmp + (size_t)k * W;
+                    for (int x = 0; x < W; x++) {
+                        dst[x] = (uint16_t)(src[x] + 4*src[x+1] + 6*src[x+2] + 4*src[x+3] + src[x+4]);
+                    }
                 }
-                if (v > a && v >= bb)
-                    tiles[(y / TILE) * TW + x / TILE]++;
+                uint8_t *out_b = b + (size_t)(d + 1) * W;
+                for (int x = 0; x < W; x++) {
+                    int sum = row_tmp[x] + 4*row_tmp[W + x] + 6*row_tmp[2*W + x] + 4*row_tmp[3*W + x] + row_tmp[4*W + x];
+                    out_b[x] = (uint8_t)((sum + 128) >> 8);
+                }
+            }
+
+            const uint8_t *b0 = b;
+            const uint8_t *b1 = b + W;
+            const uint8_t *b2 = b + 2*W;
+            
+            int32_t *target_s = (y == y_start - 1) ? s0 : (y == y_start ? s1 : s2);
+            for (int x = 0; x < W; x++) {
+                int xm = x == 0 ? 0 : x - 1;
+                int xp = x + 1 >= W ? W - 1 : x + 1;
+                int gx = (b0[xp] + 2*b1[xp] + b2[xp]) - (b0[xm] + 2*b1[xm] + b2[xm]);
+                int gy = (b2[xm] + 2*b2[x] + b2[xp]) - (b0[xm] + 2*b0[x] + b0[xp]);
+                target_s[x] = gx*gx + gy*gy;
+                if (y == y_start) {
+                    gx_curr[x] = (int16_t)gx;
+                    gy_curr[x] = (int16_t)gy;
+                }
             }
         }
 
-        int *tmp;
-        tmp = prev_gx; prev_gx = cur_gx; cur_gx = next_gx; next_gx = tmp;
-        tmp = prev_gy; prev_gy = cur_gy; cur_gy = next_gy; next_gy = tmp;
-        tmp = prev_s; prev_s = cur_s; cur_s = next_s; next_s = tmp;
+        for (int y = y_start; y < y_end; y++) {
+            int32_t *s_prev = (y == y_start) ? s0 : s0;
+            int32_t *s_curr = (y == y_start) ? s1 : s0;
+            int32_t *s_next = (y == y_start) ? s2 : s2;
+            
+            if (y > y_start) {
+                int32_t *tmp = s0; s0 = s1; s1 = s2; s2 = tmp;
+                s_prev = s0; s_curr = s1; s_next = s2;
+                
+                int next_y = y + 1;
+                if (next_y < y_end) {
+                    int ym = next_y == 0 ? 0 : next_y - 1;
+                    int yp = next_y + 1 >= H ? H - 1 : next_y + 1;
+                    for (int d = -1; d <= 1; d++) {
+                        int ry = (d == -1) ? ym : (d == 0 ? next_y : yp);
+                        for (int k = 0; k < 5; k++) {
+                            const uint8_t *src = pad + (size_t)(ry + k) * Wpad;
+                            uint16_t *dst = row_tmp + (size_t)k * W;
+                            for (int x = 0; x < W; x++) {
+                                dst[x] = (uint16_t)(src[x] + 4*src[x+1] + 6*src[x+2] + 4*src[x+3] + src[x+4]);
+                            }
+                        }
+                        uint8_t *out_b = b + (size_t)(d + 1) * W;
+                        for (int x = 0; x < W; x++) {
+                            int sum = row_tmp[x] + 4*row_tmp[W + x] + 6*row_tmp[2*W + x] + 4*row_tmp[3*W + x] + row_tmp[4*W + x];
+                            out_b[x] = (uint8_t)((sum + 128) >> 8);
+                        }
+                    }
+                    
+                    const uint8_t *b0 = b;
+                    const uint8_t *b1 = b + W;
+                    const uint8_t *b2 = b + 2*W;
+                    for (int x = 0; x < W; x++) {
+                        int xm = x == 0 ? 0 : x - 1;
+                        int xp = x + 1 >= W ? W - 1 : x + 1;
+                        int gx = (b0[xp] + 2*b1[xp] + b2[xp]) - (b0[xm] + 2*b1[xm] + b2[xm]);
+                        int gy = (b2[xm] + 2*b2[x] + b2[xp]) - (b0[xm] + 2*b0[x] + b0[xp]);
+                        s_next[x] = gx*gx + gy*gy;
+                        gx_curr[x] = (int16_t)gx;
+                        gy_curr[x] = (int16_t)gy;
+                    }
+                }
+            }
+
+            for (int x = 0; x < W; x++) {
+                int32_t v = s_curr[x];
+                int m = (v > 65025) ? 255 : (int)sqrtf((float)v);
+                lhist[m]++;
+            }
+
+            int ty = (y / TILE) * TW;
+            for (int x = 0; x < W; x++) {
+                int32_t v = s_curr[x];
+                if (v < EDGE_T * EDGE_T) continue;
+                int g = gx_curr[x], h = gy_curr[x];
+                int ax = g < 0 ? -g : g;
+                int ay = h < 0 ? -h : h;
+                int32_t a = 0, b_val = 0;
+                
+                if (12 * ay <= 5 * ax) {
+                    a = x > 0 ? s_curr[x-1] : 0;
+                    b_val = x < W-1 ? s_curr[x+1] : 0;
+                } else if (12 * ax <= 5 * ay) {
+                    a = s_prev[x];
+                    b_val = s_next[x];
+                } else if ((g > 0) == (h > 0)) {
+                    a = x > 0 ? s_prev[x-1] : 0;
+                    b_val = x < W-1 ? s_next[x+1] : 0;
+                } else {
+                    a = x < W-1 ? s_prev[x+1] : 0;
+                    b_val = x > 0 ? s_next[x-1] : 0;
+                }
+                
+                if (v > a && v >= b_val) ltiles[ty + x / TILE]++;
+            }
+        }
     }
 
-    free(b);
-    free(gxbuf);
-    free(gybuf);
-    free(sbuf);
+    free(row_tmp); free(b); free(s_rows);
+    free(gx_curr); free(gy_curr);
     return NULL;
 }
 
-void run_kernel(const uint8_t *img, int W, int H, uint32_t hist[256], uint32_t *tiles)
-{
-    int TW = (W + TILE - 1) / TILE;
-    int TH = (H + TILE - 1) / TILE;
-    int nt = TW * TH;
-    for (int i = 0; i < nt; i++) tiles[i] = 0;
+void run_kernel(const uint8_t *img, int W, int H, uint32_t hist[256], uint32_t *tiles) {
+    Ctx c;
+    c.W = W; c.H = H;
+    c.Wpad = W + 4;
+    c.Hpad = H + 4;
+    c.TW = (W + TILE - 1) / TILE;
+    c.TH = (H + TILE - 1) / TILE;
+    c.next_task = 0;
+    c.tid_counter = 0;
+    pthread_mutex_init(&c.lock, NULL);
 
-    int nthreads = H < NT ? H : NT;
-    pthread_t th[NT];
-    Task tasks[NT];
-    int per = H / nthreads;
-    int rem = H % nthreads;
-    int cur = 0;
-    for (int i = 0; i < nthreads; i++) {
-        tasks[i].img = img;
-        tasks[i].W = W;
-        tasks[i].H = H;
-        tasks[i].y0 = cur;
-        cur += per + (i < rem ? 1 : 0);
-        tasks[i].y1 = cur;
-        tasks[i].tiles = (uint32_t *)calloc(nt, sizeof(uint32_t));
-        tasks[i].TW = TW;
-        pthread_create(&th[i], NULL, worker, &tasks[i]);
+    uint8_t *pad = malloc((size_t)c.Wpad * c.Hpad);
+    if (!pad) abort();
+
+    for (int y = 0; y < c.Hpad; y++) {
+        int src_y = y - 2;
+        if (src_y < 0) src_y = 0;
+        if (src_y >= H) src_y = H - 1;
+        const uint8_t *src_row = img + (size_t)src_y * W;
+        uint8_t *dst_row = pad + (size_t)y * c.Wpad;
+        
+        for (int x = 0; x < c.Wpad; x++) {
+            int src_x = x - 2;
+            if (src_x < 0) src_x = 0;
+            if (src_x >= W) src_x = W - 1;
+            dst_row[x] = src_row[src_x];
+        }
     }
-    for (int i = 0; i < nthreads; i++) pthread_join(th[i], NULL);
-    for (int i = 0; i < 256; i++) hist[i] = 0;
-    for (int i = 0; i < nthreads; i++) {
-        for (int j = 0; j < 256; j++) hist[j] += tasks[i].hist[j];
-        for (int j = 0; j < nt; j++) tiles[j] += tasks[i].tiles[j];
-        free(tasks[i].tiles);
+    c.pad = pad;
+
+    c.hist = calloc((size_t)NTHREADS * 256, sizeof(uint32_t));
+    c.tiles = calloc((size_t)NTHREADS * c.TW * c.TH, sizeof(uint32_t));
+    if (!c.hist || !c.tiles) abort();
+
+    pthread_t th[NTHREADS];
+    for (int i = 0; i < NTHREADS; i++) pthread_create(&th[i], NULL, worker, &c);
+    for (int i = 0; i < NTHREADS; i++) pthread_join(th[i], NULL);
+
+    for (int k = 0; k < 256; k++) {
+        uint32_t v = 0;
+        for (int i = 0; i < NTHREADS; i++) v += c.hist[(size_t)i * 256 + k];
+        hist[k] = v;
     }
+
+    int nt = c.TW * c.TH;
+    for (int i = 0; i < nt; i++) {
+        uint32_t v = 0;
+        for (int k = 0; k < NTHREADS; k++) v += c.tiles[(size_t)k * nt + i];
+        tiles[i] = v;
+    }
+
+    free(pad);
+    free(c.hist);
+    free(c.tiles);
+    pthread_mutex_destroy(&c.lock);
 }
