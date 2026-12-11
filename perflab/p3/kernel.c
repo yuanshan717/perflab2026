@@ -1,167 +1,441 @@
-#include "kernel.h"
-#include <immintrin.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
-#include <stdatomic.h>
-#include <stdint.h>
+#include <immintrin.h>
 
-static uint8_t *g_W_u8;
-static const int8_t *g_X;
-static const int32_t *g_mult;
-static const uint8_t *g_expert;
-static const uint8_t *g_gate;
-static int8_t *g_Y;
-static int g_T, g_N, g_K, g_shift;
+#if defined(__GNUC__)
+#pragma GCC target("avx512f,avx512vnni")
+#endif
+
+#define BLOCK 64
 
 typedef struct {
-    uint16_t idx[2];
-} TaskInfo;
+    int t;
+    int slot;
+    int g;
+} Sel;
 
-static TaskInfo *g_tasks[8];
-static int g_task_cnt[8];
-static atomic_int g_next_e;
+typedef struct {
+    int e;
+    int n0;
+    int n1;
+} Task;
 
-static inline int32_t hsum_epi32(__m512i v) {
-    __m256i lo = _mm512_castsi512_si256(v);
-    __m256i hi = _mm512_extracti64x4_epi64(v, 1);
-    __m256i sum = _mm256_add_epi32(lo, hi);
-    __m128i sum128 = _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
-    sum128 = _mm_add_epi32(sum128, _mm_shuffle_epi32(sum128, _MM_SHUFFLE(1, 0, 3, 2)));
-    sum128 = _mm_add_epi32(sum128, _mm_shuffle_epi32(sum128, _MM_SHUFFLE(2, 3, 0, 1)));
-    return _mm_cvtsi128_si32(sum128);
+typedef struct {
+    int T, N, K, shift;
+    const int8_t *X;
+    const int8_t *W;
+    const int32_t *mult;
+    int8_t *Y;
+    const uint8_t *expert;
+    const uint8_t *gate;
+    int32_t *xsum;
+    int64_t *V;
+    int cnt[8];
+    int start[8];
+    Sel *sel;
+    Task *tasks;
+    int nt;
+    int next;
+} Ctx;
+
+static inline void tile4x4(
+    const int8_t *w0, const int8_t *w1, const int8_t *w2, const int8_t *w3,
+    int32_t m0, int32_t m1, int32_t m2, int32_t m3,
+    const int8_t *x0, const int8_t *x1, const int8_t *x2, const int8_t *x3,
+    int32_t xs0, int32_t xs1, int32_t xs2, int32_t xs3,
+    int slot0, int slot1, int slot2, int slot3,
+    int g0, int g1, int g2, int g3,
+    int64_t *V, int N, int n, int K, int shift, int64_t round)
+{
+    __m512i acc00 = _mm512_setzero_si512();
+    __m512i acc01 = _mm512_setzero_si512();
+    __m512i acc02 = _mm512_setzero_si512();
+    __m512i acc03 = _mm512_setzero_si512();
+    __m512i acc10 = _mm512_setzero_si512();
+    __m512i acc11 = _mm512_setzero_si512();
+    __m512i acc12 = _mm512_setzero_si512();
+    __m512i acc13 = _mm512_setzero_si512();
+    __m512i acc20 = _mm512_setzero_si512();
+    __m512i acc21 = _mm512_setzero_si512();
+    __m512i acc22 = _mm512_setzero_si512();
+    __m512i acc23 = _mm512_setzero_si512();
+    __m512i acc30 = _mm512_setzero_si512();
+    __m512i acc31 = _mm512_setzero_si512();
+    __m512i acc32 = _mm512_setzero_si512();
+    __m512i acc33 = _mm512_setzero_si512();
+
+    const __m512i sign = _mm512_set1_epi8((char)0x80);
+
+    int k = 0;
+    for (; k + 64 <= K; k += 64) {
+        __m512i wv0 = _mm512_loadu_si512((const void *)(w0 + k));
+        __m512i wv1 = _mm512_loadu_si512((const void *)(w1 + k));
+        __m512i wv2 = _mm512_loadu_si512((const void *)(w2 + k));
+        __m512i wv3 = _mm512_loadu_si512((const void *)(w3 + k));
+        __m512i a0 = _mm512_xor_si512(wv0, sign);
+        __m512i a1 = _mm512_xor_si512(wv1, sign);
+        __m512i a2 = _mm512_xor_si512(wv2, sign);
+        __m512i a3 = _mm512_xor_si512(wv3, sign);
+        __m512i xv0 = _mm512_loadu_si512((const void *)(x0 + k));
+        __m512i xv1 = _mm512_loadu_si512((const void *)(x1 + k));
+        __m512i xv2 = _mm512_loadu_si512((const void *)(x2 + k));
+        __m512i xv3 = _mm512_loadu_si512((const void *)(x3 + k));
+
+        acc00 = _mm512_dpbusd_epi32(acc00, a0, xv0);
+        acc01 = _mm512_dpbusd_epi32(acc01, a0, xv1);
+        acc02 = _mm512_dpbusd_epi32(acc02, a0, xv2);
+        acc03 = _mm512_dpbusd_epi32(acc03, a0, xv3);
+        acc10 = _mm512_dpbusd_epi32(acc10, a1, xv0);
+        acc11 = _mm512_dpbusd_epi32(acc11, a1, xv1);
+        acc12 = _mm512_dpbusd_epi32(acc12, a1, xv2);
+        acc13 = _mm512_dpbusd_epi32(acc13, a1, xv3);
+        acc20 = _mm512_dpbusd_epi32(acc20, a2, xv0);
+        acc21 = _mm512_dpbusd_epi32(acc21, a2, xv1);
+        acc22 = _mm512_dpbusd_epi32(acc22, a2, xv2);
+        acc23 = _mm512_dpbusd_epi32(acc23, a2, xv3);
+        acc30 = _mm512_dpbusd_epi32(acc30, a3, xv0);
+        acc31 = _mm512_dpbusd_epi32(acc31, a3, xv1);
+        acc32 = _mm512_dpbusd_epi32(acc32, a3, xv2);
+        acc33 = _mm512_dpbusd_epi32(acc33, a3, xv3);
+    }
+
+    if (k < K) {
+        int rem = K - k;
+        __mmask64 mask = (__mmask64)((1ULL << rem) - 1);
+        __m512i wv0 = _mm512_maskz_loadu_epi8(mask, w0 + k);
+        __m512i wv1 = _mm512_maskz_loadu_epi8(mask, w1 + k);
+        __m512i wv2 = _mm512_maskz_loadu_epi8(mask, w2 + k);
+        __m512i wv3 = _mm512_maskz_loadu_epi8(mask, w3 + k);
+        __m512i a0 = _mm512_xor_si512(wv0, sign);
+        __m512i a1 = _mm512_xor_si512(wv1, sign);
+        __m512i a2 = _mm512_xor_si512(wv2, sign);
+        __m512i a3 = _mm512_xor_si512(wv3, sign);
+        __m512i xv0 = _mm512_maskz_loadu_epi8(mask, x0 + k);
+        __m512i xv1 = _mm512_maskz_loadu_epi8(mask, x1 + k);
+        __m512i xv2 = _mm512_maskz_loadu_epi8(mask, x2 + k);
+        __m512i xv3 = _mm512_maskz_loadu_epi8(mask, x3 + k);
+
+        acc00 = _mm512_dpbusd_epi32(acc00, a0, xv0);
+        acc01 = _mm512_dpbusd_epi32(acc01, a0, xv1);
+        acc02 = _mm512_dpbusd_epi32(acc02, a0, xv2);
+        acc03 = _mm512_dpbusd_epi32(acc03, a0, xv3);
+        acc10 = _mm512_dpbusd_epi32(acc10, a1, xv0);
+        acc11 = _mm512_dpbusd_epi32(acc11, a1, xv1);
+        acc12 = _mm512_dpbusd_epi32(acc12, a1, xv2);
+        acc13 = _mm512_dpbusd_epi32(acc13, a1, xv3);
+        acc20 = _mm512_dpbusd_epi32(acc20, a2, xv0);
+        acc21 = _mm512_dpbusd_epi32(acc21, a2, xv1);
+        acc22 = _mm512_dpbusd_epi32(acc22, a2, xv2);
+        acc23 = _mm512_dpbusd_epi32(acc23, a2, xv3);
+        acc30 = _mm512_dpbusd_epi32(acc30, a3, xv0);
+        acc31 = _mm512_dpbusd_epi32(acc31, a3, xv1);
+        acc32 = _mm512_dpbusd_epi32(acc32, a3, xv2);
+        acc33 = _mm512_dpbusd_epi32(acc33, a3, xv3);
+    }
+
+#define OUT(r,c,ac,xs,slot,g,mm) do { \
+    int32_t aa = _mm512_reduce_add_epi32(ac); \
+    int32_t dot = aa - 128 * (xs); \
+    int64_t v = ((int64_t)dot * (mm) + round) >> shift; \
+    V[(long)(slot) * N + (n + (r))] = (int64_t)(g) * v; \
+} while (0)
+
+    OUT(0,0,acc00,xs0,slot0,g0,m0);
+    OUT(0,1,acc01,xs1,slot1,g1,m0);
+    OUT(0,2,acc02,xs2,slot2,g2,m0);
+    OUT(0,3,acc03,xs3,slot3,g3,m0);
+    OUT(1,0,acc10,xs0,slot0,g0,m1);
+    OUT(1,1,acc11,xs1,slot1,g1,m1);
+    OUT(1,2,acc12,xs2,slot2,g2,m1);
+    OUT(1,3,acc13,xs3,slot3,g3,m1);
+    OUT(2,0,acc20,xs0,slot0,g0,m2);
+    OUT(2,1,acc21,xs1,slot1,g1,m2);
+    OUT(2,2,acc22,xs2,slot2,g2,m2);
+    OUT(2,3,acc23,xs3,slot3,g3,m2);
+    OUT(3,0,acc30,xs0,slot0,g0,m3);
+    OUT(3,1,acc31,xs1,slot1,g1,m3);
+    OUT(3,2,acc32,xs2,slot2,g2,m3);
+    OUT(3,3,acc33,xs3,slot3,g3,m3);
+
+#undef OUT
 }
 
-static void* worker(void* arg) {
-    while (1) {
-        int e = atomic_fetch_add_explicit(&g_next_e, 1, memory_order_relaxed);
-        if (e >= 8) break;
-        
-        int t_cnt = g_task_cnt[e];
-        if (t_cnt == 0) continue;
-        
-        const uint8_t *w_base = g_W_u8 + (size_t)e * g_N * g_K;
-        const int32_t *m_base = g_mult + (size_t)e * g_N;
-        
-        for (int n = 0; n < g_N; n += 4) {
-            const uint8_t *w_ptr = w_base + (size_t)n * g_K;
-            __m512i acc0 = _mm512_setzero_si512();
-            __m512i acc1 = _mm512_setzero_si512();
-            __m512i acc2 = _mm512_setzero_si512();
-            __m512i acc3 = _mm512_setzero_si512();
-            
-            for (int k = 0; k < g_K; k += 64) {
-                __m512i w0 = _mm512_loadu_si512(w_ptr + 0 * g_K + k);
-                __m512i w1 = _mm512_loadu_si512(w_ptr + 1 * g_K + k);
-                __m512i w2 = _mm512_loadu_si512(w_ptr + 2 * g_K + k);
-                __m512i w3 = _mm512_loadu_si512(w_ptr + 3 * g_K + k);
-                
-                for (int t_i = 0; t_i < t_cnt; t_i++) {
-                    uint16_t t_gate = g_tasks[e][t_i].idx[0];
-                    uint16_t t_i_idx = g_tasks[e][t_i].idx[1];
-                    int t = t_i_idx >> 1;
-                    int i_idx = t_i_idx & 1;
-                    
-                    __m512i x_vec = _mm512_loadu_si512(g_X + (size_t)t * g_K + k);
-                    __m512i x_signed = _mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(x_vec, 0));
-                    
-                    __m512i x_sum = _mm512_setzero_si512();
-                    __m512i x_lo = _mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(x_vec, 0));
-                    __m512i x_hi = _mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(x_vec, 1));
-                    x_sum = _mm512_add_epi32(x_sum, x_lo);
-                    x_sum = _mm512_add_epi32(x_sum, x_hi);
-                    
-                    int32_t xs = hsum_epi32(x_sum) * 128;
-                    
-                    acc0 = _mm512_dpbusd_epi32(acc0, w0, x_vec);
-                    acc1 = _mm512_dpbusd_epi32(acc1, w1, x_vec);
-                    acc2 = _mm512_dpbusd_epi32(acc2, w2, x_vec);
-                    acc3 = _mm512_dpbusd_epi32(acc3, w3, x_vec);
-                    
-                    int32_t a0 = hsum_epi32(acc0) - xs;
-                    int32_t a1 = hsum_epi32(acc1) - xs;
-                    int32_t a2 = hsum_epi32(acc2) - xs;
-                    int32_t a3 = hsum_epi32(acc3) - xs;
-                    
-                    int64_t v0 = ((int64_t)a0 * m_base[n + 0] + (1LL << (g_shift - 1))) >> g_shift;
-                    int64_t v1 = ((int64_t)a1 * m_base[n + 1] + (1LL << (g_shift - 1))) >> g_shift;
-                    int64_t v2 = ((int64_t)a2 * m_base[n + 2] + (1LL << (g_shift - 1))) >> g_shift;
-                    int64_t v3 = ((int64_t)a3 * m_base[n + 3] + (1LL << (g_shift - 1))) >> g_shift;
-                    
-                    int g = (int)t_gate;
-                    int64_t s0 = g * v0;
-                    int64_t s1 = g * v1;
-                    int64_t s2 = g * v2;
-                    int64_t s3 = g * v3;
-                    
-                    int32_t *y_ptr = (int32_t*)&g_Y[(size_t)t * g_N + n];
-                    if (i_idx == 0) {
-                        y_ptr[0] = (int32_t)s0;
-                        y_ptr[1] = (int32_t)s1;
-                        y_ptr[2] = (int32_t)s2;
-                        y_ptr[3] = (int32_t)s3;
-                    } else {
-                        y_ptr[0] += (int32_t)s0;
-                        y_ptr[1] += (int32_t)s1;
-                        y_ptr[2] += (int32_t)s2;
-                        y_ptr[3] += (int32_t)s3;
-                    }
-                }
+static inline void tile_any(
+    int R, int C,
+    const int8_t **wptr, const int32_t *mptr,
+    const int8_t **xptr, const int32_t *xsptr,
+    const int *slotptr, const int *gptr,
+    int64_t *V, int N, int n, int K, int shift, int64_t round)
+{
+    __m512i acc[4][4];
+    for (int r = 0; r < 4; r++) {
+        for (int c = 0; c < 4; c++) {
+            acc[r][c] = _mm512_setzero_si512();
+        }
+    }
+
+    const __m512i sign = _mm512_set1_epi8((char)0x80);
+
+    int k = 0;
+    for (; k + 64 <= K; k += 64) {
+        __m512i a[4], xv[4];
+        for (int r = 0; r < R; r++) {
+            __m512i wv = _mm512_loadu_si512((const void *)(wptr[r] + k));
+            a[r] = _mm512_xor_si512(wv, sign);
+        }
+        for (int c = 0; c < C; c++) {
+            xv[c] = _mm512_loadu_si512((const void *)(xptr[c] + k));
+        }
+        for (int r = 0; r < R; r++) {
+            for (int c = 0; c < C; c++) {
+                acc[r][c] = _mm512_dpbusd_epi32(acc[r][c], a[r], xv[c]);
             }
         }
     }
-    return NULL;
+
+    if (k < K) {
+        int rem = K - k;
+        __mmask64 mask = (__mmask64)((1ULL << rem) - 1);
+        __m512i a[4], xv[4];
+        for (int r = 0; r < R; r++) {
+            __m512i wv = _mm512_maskz_loadu_epi8(mask, wptr[r] + k);
+            a[r] = _mm512_xor_si512(wv, sign);
+        }
+        for (int c = 0; c < C; c++) {
+            xv[c] = _mm512_maskz_loadu_epi8(mask, xptr[c] + k);
+        }
+        for (int r = 0; r < R; r++) {
+            for (int c = 0; c < C; c++) {
+                acc[r][c] = _mm512_dpbusd_epi32(acc[r][c], a[r], xv[c]);
+            }
+        }
+    }
+
+    for (int r = 0; r < R; r++) {
+        for (int c = 0; c < C; c++) {
+            int32_t aa = _mm512_reduce_add_epi32(acc[r][c]);
+            int32_t dot = aa - 128 * xsptr[c];
+            int64_t v = ((int64_t)dot * mptr[r] + round) >> shift;
+            V[(long)slotptr[c] * N + (n + r)] = (int64_t)gptr[c] * v;
+        }
+    }
+}
+
+static void compute_task(Ctx *ctx, Task *task)
+{
+    int e = task->e;
+    int n0 = task->n0;
+    int n1 = task->n1;
+    int cnt = ctx->cnt[e];
+    Sel *sel = ctx->sel + ctx->start[e];
+    const int8_t *We = ctx->W + (long)e * ctx->N * ctx->K;
+    const int32_t *multe = ctx->mult + (long)e * ctx->N;
+    int N = ctx->N;
+    int K = ctx->K;
+    int shift = ctx->shift;
+    int64_t round = 1LL << (shift - 1);
+    int64_t *V = ctx->V;
+    const int8_t *X = ctx->X;
+    int32_t *xsum = ctx->xsum;
+
+    for (int n = n0; n < n1; ) {
+        int R = n1 - n;
+        if (R > 4) R = 4;
+
+        const int8_t *wptr[4];
+        int32_t mptr[4];
+        for (int r = 0; r < R; r++) {
+            wptr[r] = We + (long)(n + r) * K;
+            mptr[r] = multe[n + r];
+        }
+
+        int c = 0;
+        for (; c + 4 <= cnt; c += 4) {
+            Sel *s0 = sel + c;
+            Sel *s1 = sel + c + 1;
+            Sel *s2 = sel + c + 2;
+            Sel *s3 = sel + c + 3;
+            const int8_t *x0 = X + (long)s0->t * K;
+            const int8_t *x1 = X + (long)s1->t * K;
+            const int8_t *x2 = X + (long)s2->t * K;
+            const int8_t *x3 = X + (long)s3->t * K;
+
+            if (R == 4) {
+                tile4x4(wptr[0], wptr[1], wptr[2], wptr[3],
+                        mptr[0], mptr[1], mptr[2], mptr[3],
+                        x0, x1, x2, x3,
+                        xsum[s0->t], xsum[s1->t], xsum[s2->t], xsum[s3->t],
+                        s0->slot, s1->slot, s2->slot, s3->slot,
+                        s0->g, s1->g, s2->g, s3->g,
+                        V, N, n, K, shift, round);
+            } else {
+                const int8_t *xptr[4] = {x0, x1, x2, x3};
+                int32_t xsptr[4] = {xsum[s0->t], xsum[s1->t], xsum[s2->t], xsum[s3->t]};
+                int slotptr[4] = {s0->slot, s1->slot, s2->slot, s3->slot};
+                int gptr[4] = {s0->g, s1->g, s2->g, s3->g};
+                tile_any(R, 4, wptr, mptr, xptr, xsptr, slotptr, gptr,
+                         V, N, n, K, shift, round);
+            }
+        }
+
+        int C = cnt - c;
+        if (C > 0) {
+            const int8_t *xptr[4];
+            int32_t xsptr[4];
+            int slotptr[4];
+            int gptr[4];
+            for (int j = 0; j < C; j++) {
+                Sel *s = sel + c + j;
+                xptr[j] = X + (long)s->t * K;
+                xsptr[j] = xsum[s->t];
+                slotptr[j] = s->slot;
+                gptr[j] = s->g;
+            }
+            tile_any(R, C, wptr, mptr, xptr, xsptr, slotptr, gptr,
+                     V, N, n, K, shift, round);
+        }
+
+        n += R;
+    }
+}
+
+static void *worker(void *p)
+{
+    Ctx *ctx = (Ctx *)p;
+    for (;;) {
+        int idx = __atomic_fetch_add(&ctx->next, 1, __ATOMIC_RELAXED);
+        if (idx >= ctx->nt) break;
+        compute_task(ctx, &ctx->tasks[idx]);
+    }
+    return 0;
+}
+
+static void merge_range(Ctx *ctx, int t0, int t1)
+{
+    int N = ctx->N;
+    int64_t *V = ctx->V;
+    int8_t *Y = ctx->Y;
+    for (int t = t0; t < t1; t++) {
+        int64_t *v0 = V + (long)(2 * t) * N;
+        int64_t *v1 = V + (long)(2 * t + 1) * N;
+        int8_t *y = Y + (long)t * N;
+        for (int n = 0; n < N; n++) {
+            int64_t s = (v0[n] + v1[n] + 128) >> 8;
+            if (s < -128) s = -128;
+            else if (s > 127) s = 127;
+            y[n] = (int8_t)s;
+        }
+    }
+}
+
+typedef struct {
+    Ctx *ctx;
+    int t0;
+    int t1;
+} MergeArg;
+
+static void *merge_worker(void *p)
+{
+    MergeArg *a = (MergeArg *)p;
+    merge_range(a->ctx, a->t0, a->t1);
+    return 0;
 }
 
 void run_kernel(int T, int N, int K, const int8_t *X, const int8_t *W, const int32_t *mult, int shift,
                 const uint8_t *expert, const uint8_t *gate, int8_t *Y)
 {
-    g_T = T; g_N = N; g_K = K; g_shift = shift;
-    g_X = X; g_mult = mult; g_expert = expert; g_gate = gate; g_Y = Y;
+    Ctx ctx;
+    ctx.T = T;
+    ctx.N = N;
+    ctx.K = K;
+    ctx.shift = shift;
+    ctx.X = X;
+    ctx.W = W;
+    ctx.mult = mult;
+    ctx.Y = Y;
+    ctx.expert = expert;
+    ctx.gate = gate;
 
-    g_W_u8 = (uint8_t*)_mm_malloc((size_t)8 * N * K, 64);
-    for (size_t i = 0; i < (size_t)8 * N * K; i++) g_W_u8[i] = (uint8_t)((int)W[i] + 128);
-
-    static _Atomic int task_offsets[9] = {0};
+    int32_t *xsum = (int32_t *)malloc((size_t)T * sizeof(int32_t));
     for (int t = 0; t < T; t++) {
-        atomic_fetch_add_explicit(&task_offsets[expert[2*t] + 1], 1, memory_order_relaxed);
-        atomic_fetch_add_explicit(&task_offsets[expert[2*t+1] + 1], 1, memory_order_relaxed);
+        int32_t s = 0;
+        const int8_t *x = X + (long)t * K;
+        for (int k = 0; k < K; k++) s += x[k];
+        xsum[t] = s;
     }
+    ctx.xsum = xsum;
+
+    int64_t *V = (int64_t *)malloc((size_t)T * 2 * N * sizeof(int64_t));
+    ctx.V = V;
+
+    int cnt[8] = {0};
+    for (int s = 0; s < 2 * T; s++) cnt[expert[s]]++;
+
+    int start[8];
+    int pos[8] = {0};
+    int acc = 0;
     for (int e = 0; e < 8; e++) {
-        g_task_cnt[e] = task_offsets[e+1];
+        start[e] = acc;
+        acc += cnt[e];
+        ctx.cnt[e] = cnt[e];
+        ctx.start[e] = start[e];
     }
+
+    Sel *sel = (Sel *)malloc((size_t)T * 2 * sizeof(Sel));
+    for (int s = 0; s < 2 * T; s++) {
+        int e = expert[s];
+        int idx = start[e] + pos[e]++;
+        sel[idx].t = s >> 1;
+        sel[idx].slot = s;
+        sel[idx].g = gate[s];
+    }
+    ctx.sel = sel;
+
+    int max_tasks = 8 * ((N + BLOCK - 1) / BLOCK);
+    Task *tasks = (Task *)malloc((size_t)max_tasks * sizeof(Task));
+    int nt = 0;
     for (int e = 0; e < 8; e++) {
-        g_tasks[e] = (TaskInfo*)malloc(g_task_cnt[e] * sizeof(TaskInfo));
-        task_offsets[e+1] = 0;
-    }
-
-    for (int t = 0; t < T; t++) {
-        int e0 = expert[2*t], e1 = expert[2*t+1];
-        int p0 = atomic_fetch_add_explicit(&task_offsets[e0 + 1], 1, memory_order_relaxed);
-        g_tasks[e0][p0].idx[0] = gate[2*t];
-        g_tasks[e0][p0].idx[1] = (uint16_t)(t << 1 | 0);
-        int p1 = atomic_fetch_add_explicit(&task_offsets[e1 + 1], 1, memory_order_relaxed);
-        g_tasks[e1][p1].idx[0] = gate[2*t+1];
-        g_tasks[e1][p1].idx[1] = (uint16_t)(t << 1 | 1);
-    }
-
-    int32_t *Y_tmp = (int32_t*)_mm_malloc((size_t)T * N * sizeof(int32_t), 64);
-    memset(Y_tmp, 0, (size_t)T * N * sizeof(int32_t));
-    g_Y = (int8_t*)Y_tmp;
-
-    atomic_store(&g_next_e, 0);
-    pthread_t threads[4];
-    for (int i = 0; i < 4; i++) pthread_create(&threads[i], NULL, worker, NULL);
-    for (int i = 0; i < 4; i++) pthread_join(threads[i], NULL);
-
-    for (int t = 0; t < T; t++) {
-        for (int n = 0; n < N; n++) {
-            int64_t s = ((int64_t)Y_tmp[(size_t)t * g_N + n] + 128) >> 8;
-            g_Y[(size_t)t * g_N + n] = (int8_t)(s < -128 ? -128 : s > 127 ? 127 : s);
+        if (ctx.cnt[e] > 0) {
+            for (int n0 = 0; n0 < N; n0 += BLOCK) {
+                int n1 = n0 + BLOCK;
+                if (n1 > N) n1 = N;
+                tasks[nt].e = e;
+                tasks[nt].n0 = n0;
+                tasks[nt].n1 = n1;
+                nt++;
+            }
         }
     }
+    ctx.tasks = tasks;
+    ctx.nt = nt;
 
-    _mm_free(Y_tmp);
-    _mm_free(g_W_u8);
-    for (int e = 0; e < 8; e++) free(g_tasks[e]);
+    if (nt <= 1 || (long)T * N * K < 5000000) {
+        for (int i = 0; i < nt; i++) compute_task(&ctx, &tasks[i]);
+    } else {
+        ctx.next = 0;
+        pthread_t th[4];
+        for (int i = 0; i < 4; i++) pthread_create(&th[i], 0, worker, &ctx);
+        for (int i = 0; i < 4; i++) pthread_join(th[i], 0);
+    }
+
+    if ((long)T * N < 200000) {
+        merge_range(&ctx, 0, T);
+    } else {
+        pthread_t mth[4];
+        MergeArg marg[4];
+        for (int i = 0; i < 4; i++) {
+            marg[i].ctx = &ctx;
+            marg[i].t0 = i * T / 4;
+            marg[i].t1 = (i + 1) * T / 4;
+            pthread_create(&mth[i], 0, merge_worker, &marg[i]);
+        }
+        for (int i = 0; i < 4; i++) pthread_join(mth[i], 0);
+    }
+
+    free(tasks);
+    free(sel);
+    free(V);
+    free(xsum);
 }
